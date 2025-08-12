@@ -38,7 +38,8 @@ class GlideTypingGesture {
         private var pointerData: PointerData = PointerData(mutableListOf(), 0)
         private val keySize = ViewUtils.px2dp(context.resources.getDimension(R.dimen.key_width))
         private val listeners: ArrayList<Listener> = arrayListOf()
-        private var pointerId: Int = -1
+        private val activePointerPositions: MutableMap<Int, MutableList<Position>> = linkedMapOf()
+        private val activePointerIds: MutableSet<Int> = linkedSetOf()
 
         companion object {
             private const val MAX_DETECT_TIME = 500
@@ -53,72 +54,76 @@ class GlideTypingGesture {
          */
         fun onTouchEvent(event: MotionEvent, initialKey: TextKey?): Boolean {
             when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN,
-                MotionEvent.ACTION_POINTER_DOWN -> {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                     if (event.actionMasked == MotionEvent.ACTION_DOWN) {
                         resetState()
                     }
-                    if (pointerId != -1) {
-                        // if we already have another pointer, we don't care
-                        return false
-                    }
                     val pointerIndex = event.actionIndex
-                    pointerId = event.getPointerId(pointerIndex)
-                    pointerData.apply {
-                        positions.add(Position(event.getX(pointerIndex), event.getY(pointerIndex)))
-                        startTime = System.currentTimeMillis()
+                    val pointerId = event.getPointerId(pointerIndex)
+                    if (!activePointerIds.contains(pointerId)) {
+                        activePointerIds.add(pointerId)
+                        val positions = mutableListOf(Position(event.getX(pointerIndex), event.getY(pointerIndex)))
+                        activePointerPositions[pointerId] = positions
+                        if (pointerData.positions.isEmpty()) {
+                            pointerData.startTime = System.currentTimeMillis()
+                        }
+                        pointerData.positions.add(positions.last())
                     }
                     return false
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (pointerId != event.getPointerId(event.actionIndex)) {
-                        // not our pointer.
-                        return false
-                    }
+                    // Iterate through all pointers present in this move event
+                    for (i in 0 until event.pointerCount) {
+                        val pointerId = event.getPointerId(i)
+                        if (!activePointerIds.contains(pointerId)) continue
 
-                    val pointerIndex = event.findPointerIndex(pointerId)
-                    for (i in 0..event.historySize) {
-                        val pos = when (i) {
-                            event.historySize -> Position(event.getX(pointerIndex), event.getY(pointerIndex))
-                            else -> Position(event.getHistoricalX(pointerIndex, i), event.getHistoricalY(pointerIndex, i))
-                        }
-                        pointerData.positions.add(pos)
-                        if (pointerData.isActuallyGesture == null) {
-                            // evaluate whether is actually a gesture
-                            val dist = ViewUtils.px2dp(pointerData.positions[0].dist(pos))
-                            val time = (System.currentTimeMillis() - pointerData.startTime) + 1
-                            flogDebug { "Distance glided: $dist dp with velocity: ${dist / time} dp/ms" }
-                            if (dist > keySize && (dist / time) > VELOCITY_THRESHOLD && (initialKey?.computedData?.code !in SWIPE_GESTURE_KEYS)) {
-                                pointerData.isActuallyGesture = true
-                                // Let listener know all those points need to be added.
-                                pointerData.positions.take(pointerData.positions.size - 1).forEach { point ->
-                                    listeners.forEach {
-                                        it.onGlideAddPoint(point)
+                        // Add historical points and the current point for this pointer
+                        val posList = activePointerPositions[pointerId] ?: continue
+                        for (h in 0..event.historySize) {
+                            val pos = when (h) {
+                                event.historySize -> Position(event.getX(i), event.getY(i))
+                                else -> Position(event.getHistoricalX(i, h), event.getHistoricalY(i, h))
+                            }
+                            posList.add(pos)
+                            pointerData.positions.add(pos)
+
+                            if (pointerData.isActuallyGesture == null) {
+                                // evaluate whether is actually a gesture using the very first point as anchor
+                                val dist = ViewUtils.px2dp(pointerData.positions.first().dist(pos))
+                                val time = (System.currentTimeMillis() - pointerData.startTime) + 1
+                                flogDebug { "Distance glided: $dist dp with velocity: ${dist / time} dp/ms" }
+                                if (dist > keySize && (dist / time) > VELOCITY_THRESHOLD && (initialKey?.computedData?.code !in SWIPE_GESTURE_KEYS)) {
+                                    pointerData.isActuallyGesture = true
+                                    // Let listener know all accumulated points need to be added except the last one (which will be added below)
+                                    pointerData.positions.take(pointerData.positions.size - 1).forEach { point ->
+                                        listeners.forEach { it.onGlideAddPoint(point) }
                                     }
+                                } else if (time > MAX_DETECT_TIME) {
+                                    pointerData.isActuallyGesture = false
                                 }
-                            } else if (time > MAX_DETECT_TIME) {
-                                pointerData.isActuallyGesture = false
                             }
 
-                        }
-
-                        if (pointerData.isActuallyGesture == true) {
-                            pointerData.positions.last()
-                                .let { point -> listeners.forEach { it.onGlideAddPoint(point) } }
+                            if (pointerData.isActuallyGesture == true) {
+                                listeners.forEach { it.onGlideAddPoint(pos) }
+                            }
                         }
                     }
                     return pointerData.isActuallyGesture ?: false
                 }
-                MotionEvent.ACTION_UP,
-                MotionEvent.ACTION_POINTER_UP -> {
-                    if (pointerId != event.getPointerId(event.actionIndex)) {
-                        // not our pointer.
-                        return false
+                MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
+                    val pointerIndex = event.actionIndex
+                    val pointerId = event.getPointerId(pointerIndex)
+                    if (activePointerIds.contains(pointerId)) {
+                        activePointerIds.remove(pointerId)
+                        activePointerPositions.remove(pointerId)
                     }
-                    if (pointerData.isActuallyGesture == true) {
-                        listeners.forEach { listener -> listener.onGlideComplete(pointerData) }
+                    // Complete gesture when the last active pointer is lifted
+                    if (activePointerIds.isEmpty()) {
+                        if (pointerData.isActuallyGesture == true) {
+                            listeners.forEach { it.onGlideComplete(pointerData) }
+                        }
+                        resetState()
                     }
-                    resetState()
                     return false
                 }
                 MotionEvent.ACTION_CANCEL -> {
@@ -146,7 +151,8 @@ class GlideTypingGesture {
                 startTime = 0
                 isActuallyGesture = null
             }
-            pointerId = -1
+            activePointerIds.clear()
+            activePointerPositions.clear()
         }
 
         data class PointerData(
